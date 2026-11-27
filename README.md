@@ -214,6 +214,14 @@ qz := quaternion.FromZAxisAngle(angle)
 // From Euler angles
 q := quaternion.FromEulerAngles(yaw, pitch, roll)
 
+// Orientation that looks along a direction while keeping up stable.
+// Local -Z is forward and local +Y is up; up is orthogonalized automatically.
+forward := vec3.T{1, 0, 0}
+up := vec3.T{0, 1, 0}
+q, basis, err := quaternion.LookRotation(&forward, &up)
+// basis.Right, basis.Up, basis.Forward are the world directions of the
+// local +X, +Y and -Z axes and form a right-handed orthonormal frame.
+
 // Rotate vector
 v := vec3.T{1, 0, 0}
 q.RotateVec3(&v)        // In-place
