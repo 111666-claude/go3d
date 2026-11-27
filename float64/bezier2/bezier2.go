@@ -3,10 +3,25 @@
 package bezier2
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	"sort"
 
 	"github.com/ungerik/go3d/float64/vec2"
 )
+
+// ErrNonFinite is returned when a control point or the query point
+// contains NaN or infinite components.
+var ErrNonFinite = errors.New("bezier2: non-finite input")
+
+// ErrOverflow is returned when the curve coefficients overflow float64
+// because the control points or the query point are too far apart.
+var ErrOverflow = errors.New("bezier2: curve coefficients overflow")
+
+// defaultClosestPointTolerance is the parameter precision used by
+// T.ClosestPoint when no explicit tolerance is given.
+const defaultClosestPointTolerance = 1e-12
 
 // T holds the data to define a cubic bezier spline.
 type T struct {
@@ -45,6 +60,17 @@ func (bez *T) Tangent(t float64) vec2.T {
 // Length returns the length of a cubic bezier spline from A.Point to t (0,1).
 func (bez *T) Length(t float64) float64 {
 	return Length(&bez.P0, &bez.P1, &bez.P2, &bez.P3, t)
+}
+
+// ClosestPoint returns the parameter t in [0, 1] of the point on the spline
+// closest to p, that point, and its distance to p.
+// All interior minima and both end points are considered, so the result is
+// the global closest point, not the first local minimum. If several points
+// are equally close, the one with the smallest t is returned.
+// An error is returned for non-finite input or if the curve coefficients
+// overflow float64.
+func (bez *T) ClosestPoint(p *vec2.T) (t float64, point vec2.T, dist float64, err error) {
+	return ClosestPoint(&bez.P0, &bez.P1, &bez.P2, &bez.P3, p, defaultClosestPointTolerance)
 }
 
 // Point returns a point on a cubic bezier spline at t (0,1).
@@ -118,4 +144,177 @@ func Length(p0, p1, p2, p3 *vec2.T, t float64) float64 {
 	result.Add(&pBf)
 
 	return result.Length()
+}
+
+// ClosestPoint returns the parameter t in [0, 1] of the point on the spline
+// closest to p, that point, and its distance to p.
+// tol is the desired precision of the returned parameter t; if tol <= 0
+// (or not finite) a default precision is used.
+// All interior minima and both end points are considered, so the result is
+// the global closest point, not the first local minimum. If several points
+// are equally close, the one with the smallest t is returned.
+// An error is returned for non-finite input or if the curve coefficients
+// overflow float64.
+func ClosestPoint(p0, p1, p2, p3, p *vec2.T, tol float64) (bestT float64, bestPoint vec2.T, bestDist float64, err error) {
+	for _, v := range [...]*vec2.T{p0, p1, p2, p3, p} {
+		if math.IsNaN(v[0]) || math.IsNaN(v[1]) ||
+			math.IsInf(v[0], 0) || math.IsInf(v[1], 0) {
+			return 0, vec2.T{}, 0, ErrNonFinite
+		}
+	}
+	if tol <= 0 || math.IsNaN(tol) || math.IsInf(tol, 0) {
+		tol = defaultClosestPointTolerance
+	}
+
+	// Coefficients of B(t) - p as a*t^3 + b*t^2 + c*t + d per component.
+	ax := -p0[0] + 3*p1[0] - 3*p2[0] + p3[0]
+	ay := -p0[1] + 3*p1[1] - 3*p2[1] + p3[1]
+	bx := 3*p0[0] - 6*p1[0] + 3*p2[0]
+	by := 3*p0[1] - 6*p1[1] + 3*p2[1]
+	cx := -3*p0[0] + 3*p1[0]
+	cy := -3*p0[1] + 3*p1[1]
+	dx := p0[0] - p[0]
+	dy := p0[1] - p[1]
+
+	coeffs := [...]float64{ax, ay, bx, by, cx, cy, dx, dy}
+	scale := 0.0
+	for _, c := range coeffs {
+		if math.IsNaN(c) || math.IsInf(c, 0) {
+			return 0, vec2.T{}, 0, ErrOverflow
+		}
+		scale = math.Max(scale, math.Abs(c))
+	}
+	if scale == 0 {
+		// The curve is a single point located exactly at p.
+		return 0, *p0, 0, nil
+	}
+	if ax == 0 && ay == 0 && bx == 0 && by == 0 && cx == 0 && cy == 0 {
+		// Degenerate curve: all control points coincide.
+		return 0, *p0, math.Hypot(dx, dy), nil
+	}
+
+	// Scale the problem to unit size so the root finder works for
+	// arbitrarily small or large coordinates. Scaling f by a positive
+	// constant does not change its roots.
+	invScale := 1 / scale
+	sax, say := ax*invScale, ay*invScale
+	sbx, sby := bx*invScale, by*invScale
+	scx, scy := cx*invScale, cy*invScale
+	sdx, sdy := dx*invScale, dy*invScale
+
+	// The squared distance to p is stationary where
+	// f(t) = (B(t) - p) . B'(t) = 0, a polynomial of degree 5.
+	f := [6]float64{
+		scx*sdx + scy*sdy,
+		2*(sbx*sdx+sby*sdy) + scx*scx + scy*scy,
+		3*(sax*sdx+say*sdy) + 3*(sbx*scx+sby*scy),
+		4*(sax*scx+say*scy) + 2*(sbx*sbx+sby*sby),
+		5 * (sax*sbx + say*sby),
+		3 * (sax*sax + say*say),
+	}
+
+	distAt := func(t float64) float64 {
+		x := ((ax*t+bx)*t+cx)*t + dx
+		y := ((ay*t+by)*t+cy)*t + dy
+		return math.Hypot(x, y)
+	}
+
+	// Candidates: both end points and all interior stationary points,
+	// in increasing t order so ties resolve to the smallest t.
+	bestT, bestDist = 0, distAt(0)
+	for _, r := range stationaryPoints(&f, tol) {
+		if d := distAt(r); d < bestDist {
+			bestT, bestDist = r, d
+		}
+	}
+	if d := distAt(1); d < bestDist {
+		bestT, bestDist = 1, d
+	}
+
+	bestPoint = vec2.T{
+		((ax*bestT+bx)*bestT+cx)*bestT + dx + p[0],
+		((ay*bestT+by)*bestT+cy)*bestT + dy + p[1],
+	}
+	return bestT, bestPoint, bestDist, nil
+}
+
+// stationaryPoints returns all roots of the degree <= 5 polynomial
+// f (power basis, f[0] + f[1]*t + ... + f[5]*t^5) inside (0, 1),
+// sorted in ascending order.
+func stationaryPoints(f *[6]float64, tol float64) []float64 {
+	// Convert to the Bernstein basis on [0, 1] to use the convex hull
+	// property for root isolation.
+	b := [6]float64{
+		f[0],
+		f[0] + f[1]/5,
+		f[0] + 2*f[1]/5 + f[2]/10,
+		f[0] + 3*f[1]/5 + 3*f[2]/10 + f[3]/10,
+		f[0] + 4*f[1]/5 + 3*f[2]/5 + 2*f[3]/5 + f[4]/5,
+		f[0] + f[1] + f[2] + f[3] + f[4] + f[5],
+	}
+	var roots []float64
+	findRoots(&b, 0, 1, 0, tol, &roots)
+	if len(roots) == 0 {
+		return nil
+	}
+	sort.Float64s(roots)
+	// Merge duplicates (a root exactly on a split point is found twice).
+	merged := roots[:1]
+	for _, r := range roots[1:] {
+		if r-merged[len(merged)-1] > tol {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+// maxRootDepth bounds the recursion of findRoots. 64 halvings of [0, 1]
+// are far below any useful parameter precision.
+const maxRootDepth = 64
+
+// findRoots isolates roots of a degree 5 polynomial in Bernstein form
+// on [t0, t1] by recursive subdivision.
+func findRoots(b *[6]float64, t0, t1 float64, depth int, tol float64, roots *[]float64) {
+	pos, neg, zero := false, false, false
+	for _, v := range b {
+		switch {
+		case v > 0:
+			pos = true
+		case v < 0:
+			neg = true
+		default:
+			zero = true
+		}
+	}
+	switch {
+	case !pos && !neg:
+		// Zero polynomial on this interval, no isolated root to report.
+		return
+	case pos != neg && !zero:
+		// Strictly positive or strictly negative hull: no root inside.
+		return
+	case t1-t0 <= tol || depth >= maxRootDepth:
+		*roots = append(*roots, 0.5*(t0+t1))
+		return
+	}
+	// Subdivide at the midpoint with de Casteljau.
+	var l1, l2, l3, l4, l5 [6]float64
+	for i := 0; i < 5; i++ {
+		l1[i] = 0.5 * (b[i] + b[i+1])
+	}
+	for i := 0; i < 4; i++ {
+		l2[i] = 0.5 * (l1[i] + l1[i+1])
+	}
+	for i := 0; i < 3; i++ {
+		l3[i] = 0.5 * (l2[i] + l2[i+1])
+	}
+	for i := 0; i < 2; i++ {
+		l4[i] = 0.5 * (l3[i] + l3[i+1])
+	}
+	l5[0] = 0.5 * (l4[0] + l4[1])
+	left := [6]float64{b[0], l1[0], l2[0], l3[0], l4[0], l5[0]}
+	right := [6]float64{l5[0], l4[1], l3[2], l2[3], l1[4], b[5]}
+	tm := 0.5 * (t0 + t1)
+	findRoots(&left, t0, tm, depth+1, tol, roots)
+	findRoots(&right, tm, t1, depth+1, tol, roots)
 }
