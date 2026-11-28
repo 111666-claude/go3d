@@ -193,6 +193,12 @@ proj.AssignFrustum(left, right, bottom, top, znear, zfar)
 // Orthographic (2D or CAD)
 proj.AssignOrthogonalProjection(left, right, bottom, top, znear, zfar)
 
+// Replace the near plane of a perspective projection with an arbitrary
+// view-space plane (a, b, c, d), normal pointing away from the camera.
+// Returns a new matrix; the original projection is left unchanged.
+nearPlane := vec4.T{0.2, 0, -1, -1} // tilted cut plane
+clipped, err := proj.ObliqueNearPlane(&nearPlane)
+
 // Matrix multiplication
 mvp := mat4.Ident
 mvp.AssignMul(&projection, &view)
