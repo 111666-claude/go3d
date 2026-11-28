@@ -69,6 +69,7 @@ Every type has its own sub-package and is named `T`. Packages under `float64/` u
 | `mat3` | 3×3 matrices | 36 bytes |
 | `mat4` | 4×4 matrices | 64 bytes (one cache line!) |
 | `quaternion` | Quaternions for 3D rotations | 16 bytes |
+| `attitude` | Piecewise constant angular velocity attitude trajectories | - |
 | `fmath` | Fast math functions (float32) | - |
 
 ### Float64 Packages
@@ -78,6 +79,35 @@ All types are available in float64 precision under `float64/`:
 - `float64/vec2`, `float64/vec3`, `float64/vec4`
 - `float64/mat2`, `float64/mat3`, `float64/mat4`
 - `float64/quaternion`
+- `float64/attitude`
+
+### Attitude Trajectories
+
+A game camera often receives time-stamped three-axis angular velocity samples
+and has to report a continuous orientation at every sample time. Adding up the
+Euler angles of each axis is wrong because it ignores the order of the
+rotations. `attitude` builds a piecewise constant angular velocity trajectory
+instead: every interval integrates its local angular velocity into the
+orientation reached at the end of the interval, and adjacent intervals share
+their boundary orientation.
+
+```go
+import "github.com/ungerik/go3d/attitude"
+
+// Half a second at pi rad/s around Z is a quarter turn: X becomes Y.
+traj, err := attitude.FromIntervals(&quaternion.Ident, []attitude.Interval{
+    {Start: 0, End: 0.5, AngularVelocity: vec3.T{0, 0, math.Pi}},
+})
+q := traj.At(0.5)
+```
+
+Local angular velocities are composed by right multiplication in time order,
+so rotating around X and then around Z gives a different attitude than rotating
+around Z and then around X; the three components of an angular velocity are not
+Euler angle rates. The initial quaternion is normalized and its sign canonicalized,
+so `q` and `-q` build exactly the same trajectory. Zero angular velocity, gaps
+between intervals, out-of-span queries, non-unit input, unordered or duplicate
+times and non-finite values are handled explicitly (see the package documentation).
 
 ### Utility Packages
 
